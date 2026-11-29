@@ -39,3 +39,6 @@ snapshots-tmp
 # generated types
 .astro/
 dist/
+
+# cf build output
+.cloudflare
