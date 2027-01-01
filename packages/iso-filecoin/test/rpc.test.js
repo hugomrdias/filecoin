@@ -2,7 +2,14 @@ import assert from 'assert'
 import { ZodError } from 'zod'
 import { Address } from '../src/index.js'
 import { Message } from '../src/message.js'
-import { RPC, ValidationRpcError } from '../src/rpc.js'
+import {
+  HttpError,
+  JsonError,
+  JsonRpcError,
+  RequestError,
+  RPC,
+  ValidationRpcError,
+} from '../src/rpc.js'
 import * as Wallet from '../src/wallet.js'
 
 const API = 'https://api.calibration.node.glif.io'
@@ -448,5 +455,162 @@ describe('lotus rpc errors', () => {
       return
     }
     assert.fail('should fail')
+  })
+})
+
+describe('lotus rpc content-type handling', () => {
+  /**
+   * @param {string} body
+   * @param {ResponseInit} [init]
+   * @returns {typeof globalThis.fetch}
+   */
+  const mockFetch = (body, init = {}) => {
+    const encoder = new TextEncoder()
+    return () => {
+      const response = new Response(encoder.encode(body), init)
+      if (!new Headers(init.headers).has('content-type')) {
+        response.headers.delete('content-type')
+      }
+      return Promise.resolve(response)
+    }
+  }
+
+  it('parses valid JSON response without Content-Type header', async () => {
+    const payload = { Version: '1.34.0', APIVersion: 131328, BlockDelay: 30 }
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      {
+        fetch: mockFetch(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: payload })
+        ),
+      }
+    )
+    const rsp = await rpc.version()
+
+    assert.equal(rsp.error, undefined)
+    assert.deepStrictEqual(rsp.result, payload)
+  })
+
+  it('parses valid JSON response with text/plain Content-Type header', async () => {
+    const payload = { Version: '1.34.0', APIVersion: 131328, BlockDelay: 30 }
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      {
+        fetch: mockFetch(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: payload }),
+          { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }
+        ),
+      }
+    )
+    const rsp = await rpc.version()
+
+    assert.equal(rsp.error, undefined)
+    assert.deepStrictEqual(rsp.result, payload)
+  })
+
+  it('parses valid JSON response with application/json Content-Type header', async () => {
+    const payload = { Version: '1.34.0', APIVersion: 131328, BlockDelay: 30 }
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      {
+        fetch: mockFetch(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: payload }),
+          { headers: { 'Content-Type': 'application/json; charset=utf-8' } }
+        ),
+      }
+    )
+    const rsp = await rpc.version()
+
+    assert.equal(rsp.error, undefined)
+    assert.deepStrictEqual(rsp.result, payload)
+  })
+
+  it('returns JsonRpcError when JSON-RPC error has no Content-Type header', async () => {
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      {
+        fetch: mockFetch(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32000, message: 'actor not found' },
+          })
+        ),
+      }
+    )
+    const rsp = await rpc.version()
+
+    assert.ok(rsp.error instanceof JsonRpcError)
+    assert.equal(rsp.error.message, 'actor not found')
+  })
+
+  it('returns RequestError for non-JSON body without Content-Type header', async () => {
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      { fetch: mockFetch('<html>Bad Gateway</html>') }
+    )
+    const rsp = await rpc.version()
+
+    assert.ok(rsp.error instanceof RequestError)
+    assert.equal(rsp.error.message, 'Response is not JSON')
+  })
+
+  it('returns RequestError for empty body without Content-Type header', async () => {
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      { fetch: mockFetch('') }
+    )
+    const rsp = await rpc.version()
+
+    assert.ok(rsp.error instanceof RequestError)
+    assert.equal(rsp.error.message, 'Response is not JSON')
+  })
+
+  it('returns RequestError for non-object JSON body', async () => {
+    for (const body of ['null', '[]', '"hello"']) {
+      const rpc = new RPC(
+        { api: 'https://rpc.invalid' },
+        { fetch: mockFetch(body) }
+      )
+      const rsp = await rpc.version()
+
+      assert.ok(rsp.error instanceof RequestError)
+      assert.equal(rsp.error.message, 'Response is not JSON')
+    }
+  })
+
+  it('returns JsonError for non-2xx JSON object response without Content-Type header', async () => {
+    const errBody = { error: 'rate limit exceeded' }
+    const rpc = new RPC(
+      { api: 'https://rpc.invalid' },
+      {
+        fetch: mockFetch(JSON.stringify(errBody), {
+          status: 429,
+          statusText: 'Too Many Requests',
+        }),
+      }
+    )
+    const rsp = await rpc.version()
+
+    assert.ok(rsp.error instanceof JsonError)
+    assert.deepStrictEqual(rsp.error.cause, errBody)
+  })
+
+  it('returns HttpError for non-2xx non-JSON or primitive body without Content-Type header', async () => {
+    for (const body of ['<html>502 Bad Gateway</html>', '500']) {
+      const rpc = new RPC(
+        { api: 'https://rpc.invalid' },
+        {
+          fetch: mockFetch(body, {
+            status: 500,
+            statusText: 'Internal Server Error',
+          }),
+        }
+      )
+      const rsp = await rpc.version()
+
+      assert.ok(rsp.error instanceof HttpError)
+      assert.equal(rsp.error.code, 500)
+    }
   })
 })

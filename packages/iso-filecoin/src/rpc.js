@@ -1,4 +1,4 @@
-import { request } from 'iso-web/http'
+import { HttpError, JsonError, RequestError, request } from 'iso-web/http'
 import * as z from 'zod'
 import { Message } from './message.js'
 import { Signature } from './signature.js'
@@ -19,7 +19,7 @@ export {
 
 /**
  * @typedef {import('iso-web/types').RequestOptions} RequestOptions
- * @typedef {import('iso-web/http').Errors | import('iso-web/http').JsonError} RequestErrors
+ * @typedef {import('iso-web/http').Errors | import('iso-web/http').JsonError | import('iso-web/http').RequestError} RequestErrors
  */
 
 /**
@@ -592,12 +592,10 @@ export class RPC {
       ...fetchOptions,
     }
 
-    const r = await /** @type {typeof request.json.post<JsonRpcResponse>} */ (
-      request.json.post
-    )(this.api, {
+    const r = await request.post(this.api, {
       ...opts,
       headers: this.headers,
-      body: {
+      json: {
         jsonrpc: '2.0',
         method: rpcOptions.method,
         params: rpcOptions.params,
@@ -607,20 +605,66 @@ export class RPC {
 
     // normal request error
     if (r.error) {
+      if (HttpError.is(r.error)) {
+        const contentType = r.error.response.headers.get('content-type')
+        try {
+          const text = await r.error.response.clone().text()
+          if (contentType?.includes('json')) {
+            return {
+              result: undefined,
+              error: new JsonError({ cause: JSON.parse(text) }),
+            }
+          }
+          if (text) {
+            const parsed = JSON.parse(text)
+            if (parsed !== null && typeof parsed === 'object') {
+              return {
+                result: undefined,
+                error: new JsonError({ cause: parsed }),
+              }
+            }
+          }
+        } catch {
+          // Fall back to the original HttpError when body is not valid JSON
+        }
+      }
       return {
         result: undefined,
         error: r.error,
       }
     }
 
-    // json rpc error
-    if (r.result.error) {
+    /** @type {JsonRpcResponse} */
+    let data
+    try {
+      const text = await r.result.clone().text()
+      const parsed = JSON.parse(text)
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed)
+      ) {
+        return {
+          result: undefined,
+          error: new RequestError('Response is not JSON', { cause: r.result }),
+        }
+      }
+      data = /** @type {JsonRpcResponse} */ (parsed)
+    } catch {
       return {
         result: undefined,
-        error: new JsonRpcError(r.result.error),
+        error: new RequestError('Response is not JSON', { cause: r.result }),
       }
     }
-    return { result: /** @type {R} */ (r.result.result), error: undefined }
+
+    // json rpc error
+    if (data.error) {
+      return {
+        result: undefined,
+        error: new JsonRpcError(data.error),
+      }
+    }
+    return { result: /** @type {R} */ (data.result), error: undefined }
   }
 
   /**
